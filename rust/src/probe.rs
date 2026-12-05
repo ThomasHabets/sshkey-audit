@@ -153,11 +153,38 @@ fn connect_with_retries(account: &Account, known_hosts: Option<&Path>) -> Result
 pub fn offer(account: &Account, known_hosts: Option<&Path>, key: &PublicKey) -> Result<bool> {
     let session = connect_with_retries(account, known_hosts)?;
     // This sends a public-key query with the signature flag unset.
-    let status = unsafe { ssh::ssh_userauth_try_publickey(session.0, null(), key.0) };
+    let mut status = unsafe { ssh::ssh_userauth_try_publickey(session.0, null(), key.0) };
+    let mut error = session.error();
+    if status == ssh::ssh_auth_e_SSH_AUTH_DENIED
+        && error
+            == concat!(
+                "The key algorithm 'ssh-rsa' is not allowed to be used by",
+                " PUBLICKEY_ACCEPTED_TYPES configuration option"
+            )
+    {
+        // The first query was blocked locally. Permit the legacy algorithm
+        // only for this unsigned offer on the already verified connection.
+        debug!(
+            "{}@{}:{} retrying unsigned RSA offer with ssh-rsa",
+            account.user, account.host, account.port
+        );
+        // libssh copies the NUL-terminated algorithm name into the session.
+        unsafe {
+            if ssh::ssh_options_set(
+                session.0,
+                SSH_OPTIONS_PUBLICKEY_ACCEPTED_TYPES,
+                c"ssh-rsa".as_ptr().cast(),
+            ) != 0
+            {
+                bail!("could not enable legacy RSA offer: {}", session.error());
+            }
+            status = ssh::ssh_userauth_try_publickey(session.0, null(), key.0);
+        }
+        error = session.error();
+    }
     if status == ssh::ssh_auth_e_SSH_AUTH_SUCCESS {
         return Ok(true);
     }
-    let error = session.error();
     // libssh also returns DENIED for local algorithm and key-size checks.
     // Only its diagnostic from the server failure packet establishes rejection.
     if status == ssh::ssh_auth_e_SSH_AUTH_DENIED
