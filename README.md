@@ -93,6 +93,9 @@ files. Use `--known-hosts FILE` to select a different per-user trust file.
 Each offer is unsigned and ends without opening a channel,
 or running a remote command. An accepted offer is one step in SSH
 authentication. The audit covers the supplied inventory.
+Different host and port pairs are probed in parallel. Accounts sharing
+a host and port are probed one at a time, with keys offered in file order.
+Use consistent hostnames for accounts on the same endpoint.
 
 The probe logs to stderr at `info` by default. Results that match policy
 are logged at `debug`, mismatches at `warn`, and failed probes at `error`.

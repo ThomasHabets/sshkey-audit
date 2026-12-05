@@ -1,17 +1,19 @@
 mod probe;
 
 use std::{
+    collections::{BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
     process::ExitCode,
     str::FromStr,
+    thread,
 };
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use log::{LevelFilter, debug, error, warn};
 
-use sshkey_probe::{Accounts, Groups, Keys, resolve_accounts};
+use sshkey_probe::{Account, Accounts, Groups, Key, Keys, resolve_accounts};
 
 #[derive(Parser)]
 #[command(about = "Audit SSH public-key offers against account policy")]
@@ -61,40 +63,109 @@ fn run(args: Args) -> Result<u8> {
         .transpose()?
         .unwrap_or_default();
     let expected = resolve_accounts(keys, &groups, accounts)?;
+    // Validate the full inventory before any worker connects.
+    for key in keys {
+        probe::PublicKey::import(key)?;
+    }
+
+    let mut endpoints = HashMap::<_, Vec<_>>::new();
+    for (account, expected) in accounts.iter().zip(&expected) {
+        let endpoint = (
+            account.host.trim_end_matches('.').to_ascii_lowercase(),
+            account.port,
+        );
+        endpoints
+            .entry(endpoint)
+            .or_default()
+            .push((account, expected));
+    }
+
+    let known_hosts = args.known_hosts.as_deref();
+    Ok(thread::scope(|scope| {
+        let mut workers = Vec::with_capacity(endpoints.len());
+        let mut exit = 0;
+        for ((host, port), accounts) in endpoints {
+            let worker = thread::Builder::new()
+                .spawn_scoped(scope, move || probe_endpoint(keys, accounts, known_hosts));
+            match worker {
+                Ok(worker) => workers.push((host, port, worker)),
+                Err(err) => {
+                    error!("{host}:{port} could not start probe worker: {err}");
+                    exit = 2;
+                }
+            }
+        }
+        for (host, port, worker) in workers {
+            match worker.join() {
+                Ok(Ok(code)) => exit = exit.max(code),
+                Ok(Err(err)) => {
+                    error!("{host}:{port} probe worker failed: {err:#}");
+                    exit = 2;
+                }
+                Err(_) => {
+                    error!("{host}:{port} probe worker panicked");
+                    exit = 2;
+                }
+            }
+        }
+        exit
+    }))
+}
+
+/// Probe accounts sharing an endpoint serially, keeping libssh keys local to the worker.
+fn probe_endpoint(
+    keys: &[Key],
+    accounts: Vec<(&Account, &BTreeSet<String>)>,
+    known_hosts: Option<&Path>,
+) -> Result<u8> {
     let public_keys = keys
         .iter()
         .map(probe::PublicKey::import)
         .collect::<Result<Vec<_>>>()?;
+    Ok(accounts
+        .into_iter()
+        .map(|(account, expected)| {
+            probe_account(account, expected, keys, &public_keys, known_hosts)
+        })
+        .max()
+        .unwrap_or(0))
+}
 
+/// Probe one account's keys in inventory order and classify the results.
+fn probe_account(
+    account: &Account,
+    expected: &BTreeSet<String>,
+    keys: &[Key],
+    public_keys: &[probe::PublicKey],
+    known_hosts: Option<&Path>,
+) -> u8 {
     let mut exit = 0;
-    for (account, expected) in accounts.iter().zip(expected) {
-        let mut target = format!("{}@{}", account.user, account.host);
-        if account.port != 22 {
-            target.push_str(&format!(":{}", account.port));
-        }
-        for (key, public_key) in keys.iter().zip(&public_keys) {
-            let allowed = expected.contains(&key.id);
-            let expected = if allowed { "accepted" } else { "rejected" };
-            let pair = format!("{target}\t{:?}\texpected={expected}", key.id);
-            debug!("Probing {pair}");
-            match probe::offer(account, args.known_hosts.as_deref(), public_key) {
-                Ok(observed) => {
-                    let outcome = if observed { "accepted" } else { "rejected" };
-                    if observed != allowed {
-                        exit = exit.max(1);
-                        warn!("{pair}\tobserved={outcome} (mismatch)");
-                    } else {
-                        debug!("{pair}\tobserved={outcome}");
-                    }
+    let mut target = format!("{}@{}", account.user, account.host);
+    if account.port != 22 {
+        target.push_str(&format!(":{}", account.port));
+    }
+    for (key, public_key) in keys.iter().zip(public_keys) {
+        let allowed = expected.contains(&key.id);
+        let expected = if allowed { "accepted" } else { "rejected" };
+        let pair = format!("{target}\t{:?}\texpected={expected}", key.id);
+        debug!("Probing {pair}");
+        match probe::offer(account, known_hosts, public_key) {
+            Ok(observed) => {
+                let outcome = if observed { "accepted" } else { "rejected" };
+                if observed != allowed {
+                    exit = exit.max(1);
+                    warn!("{pair}\tobserved={outcome} (mismatch)");
+                } else {
+                    debug!("{pair}\tobserved={outcome}");
                 }
-                Err(error) => {
-                    exit = 2;
-                    error!("{pair}\tobserved=error ({:?})", format!("{error:#}"));
-                }
+            }
+            Err(error) => {
+                exit = 2;
+                error!("{pair}\tobserved=error ({:?})", format!("{error:#}"));
             }
         }
     }
-    Ok(exit)
+    exit
 }
 
 /// Parse CLI arguments and report fatal errors with their causes.
