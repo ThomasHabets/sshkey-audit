@@ -2,6 +2,8 @@ use std::ffi::{CStr, CString, c_long, c_uint, c_void};
 use std::io;
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use libssh_rs_sys as ssh;
@@ -105,6 +107,9 @@ impl Session {
                 if error.starts_with("Timeout connecting to ") || error == "Connection timed out" {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, error).into());
                 }
+                if is_throttled(&error) {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionReset, error).into());
+                }
                 bail!(error);
             }
             let trust = ssh::ssh_session_is_known_server(raw);
@@ -127,31 +132,55 @@ impl Drop for Session {
     }
 }
 
-/// Open a fresh session for each connection retry and stop on other errors.
-fn connect_with_retries(account: &Account, known_hosts: Option<&Path>) -> Result<Session> {
-    let mut retries = 0;
-    loop {
-        match Session::connect(account, known_hosts) {
-            Err(error)
-                if retries < CONNECTION_RETRIES
-                    && error
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|error| error.kind() == io::ErrorKind::TimedOut) =>
-            {
-                retries += 1;
-                debug!(
-                    "{}@{}:{} connection timed out; retry {retries}/{CONNECTION_RETRIES}",
-                    account.user, account.host, account.port
-                );
-            }
-            result => return result,
-        }
-    }
+/// Identify libssh disconnect diagnostics that may indicate server throttling.
+fn is_throttled(error: &str) -> bool {
+    matches!(
+        error,
+        "Socket error: Connection reset by peer" | "Socket error: disconnected"
+    )
 }
 
-/// Send one unsigned offer and return whether the server accepted it.
-pub fn offer(account: &Account, known_hosts: Option<&Path>, key: &PublicKey) -> Result<bool> {
-    let session = connect_with_retries(account, known_hosts)?;
+/// Probe one key with a shared retry budget for timeouts and suspected throttling.
+pub fn offer(
+    account: &Account,
+    known_hosts: Option<&Path>,
+    key: &PublicKey,
+    throttle_delay: Duration,
+) -> Result<bool> {
+    for retry in 1..=CONNECTION_RETRIES {
+        let result = offer_once(account, known_hosts, key);
+        let Some(kind) = result
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<io::Error>())
+            .map(io::Error::kind)
+        else {
+            return result;
+        };
+        match kind {
+            io::ErrorKind::TimedOut => debug!(
+                "{}@{}:{} connection timed out; retry {retry}/{CONNECTION_RETRIES}",
+                account.user, account.host, account.port
+            ),
+            io::ErrorKind::ConnectionReset => {
+                debug!(
+                    "{}@{}:{} possible SSH throttling; retry {retry}/{CONNECTION_RETRIES} after {}s",
+                    account.user,
+                    account.host,
+                    account.port,
+                    throttle_delay.as_secs()
+                );
+                thread::sleep(throttle_delay);
+            }
+            _ => return result,
+        }
+    }
+    offer_once(account, known_hosts, key)
+}
+
+/// Send an unsigned offer on a fresh, verified connection.
+fn offer_once(account: &Account, known_hosts: Option<&Path>, key: &PublicKey) -> Result<bool> {
+    let session = Session::connect(account, known_hosts)?;
     // This sends a public-key query with the signature flag unset.
     let mut status = unsafe { ssh::ssh_userauth_try_publickey(session.0, null(), key.0) };
     let mut error = session.error();
@@ -192,5 +221,9 @@ pub fn offer(account: &Account, known_hosts: Option<&Path>, key: &PublicKey) -> 
     {
         return Ok(false);
     }
-    bail!("SSH offer failed (status {status}): {error}")
+    let message = format!("SSH offer failed (status {status}): {error}");
+    if is_throttled(&error) {
+        return Err(io::Error::new(io::ErrorKind::ConnectionReset, message).into());
+    }
+    bail!(message)
 }

@@ -33,6 +33,9 @@ struct Args {
     /// Use this file in place of the per-user known_hosts file.
     #[arg(long)]
     known_hosts: Option<PathBuf>,
+    /// Seconds to wait before retrying a suspected rate-limit disconnect.
+    #[arg(long, default_value_t = 10)]
+    throttle_delay: u64,
 }
 
 /// Read and parse an input file, attaching its path to any error.
@@ -101,13 +104,14 @@ fn run(args: Args, display: &MultiProgress) -> Result<u8> {
         progress.enable_steady_tick(Duration::from_millis(200));
     }
     let known_hosts = args.known_hosts.as_deref();
+    let throttle_delay = Duration::from_secs(args.throttle_delay);
     let exit = thread::scope(|scope| {
         let mut workers = Vec::with_capacity(endpoints.len());
         let mut exit = 0;
         for ((host, port), accounts) in endpoints {
             let progress = &progress;
             let worker = thread::Builder::new().spawn_scoped(scope, move || {
-                probe_endpoint(keys, accounts, known_hosts, progress)
+                probe_endpoint(keys, accounts, known_hosts, progress, throttle_delay)
             });
             match worker {
                 Ok(worker) => workers.push((host, port, worker)),
@@ -147,6 +151,7 @@ fn probe_endpoint(
     accounts: Vec<(&Account, &BTreeSet<String>)>,
     known_hosts: Option<&Path>,
     progress: &ProgressBar,
+    throttle_delay: Duration,
 ) -> Result<u8> {
     let public_keys = keys
         .iter()
@@ -155,7 +160,15 @@ fn probe_endpoint(
     Ok(accounts
         .into_iter()
         .map(|(account, expected)| {
-            probe_account(account, expected, keys, &public_keys, known_hosts, progress)
+            probe_account(
+                account,
+                expected,
+                keys,
+                &public_keys,
+                known_hosts,
+                progress,
+                throttle_delay,
+            )
         })
         .max()
         .unwrap_or(0))
@@ -169,6 +182,7 @@ fn probe_account(
     public_keys: &[probe::PublicKey],
     known_hosts: Option<&Path>,
     progress: &ProgressBar,
+    throttle_delay: Duration,
 ) -> u8 {
     let mut exit = 0;
     let mut target = format!("{}@{}", account.user, account.host);
@@ -180,7 +194,7 @@ fn probe_account(
         let expected = if allowed { "accepted" } else { "rejected" };
         let pair = format!("{target}\t{:?}\texpected={expected}", key.id);
         debug!("Probing {pair}");
-        match probe::offer(account, known_hosts, public_key) {
+        match probe::offer(account, known_hosts, public_key, throttle_delay) {
             Ok(observed) => {
                 let outcome = if observed { "accepted" } else { "rejected" };
                 if observed != allowed {

@@ -87,7 +87,10 @@ it uses.
 The Rust probe connects on port 22 by default. To set a port for an account,
 use `user@host:2222` in `accounts.txt`, or `user@host:2222:/path/to/authorized_keys`
 when the entry also includes a path. A digits-only first suffix is treated
-as a port. A connection timeout is retried up to three times per key.
+as a port. Connection timeouts and suspected throttling disconnects share
+a budget of three retries per key–account pair. The probe waits 10 seconds
+before retrying a reset-by-peer or disconnected socket. Set
+`--throttle-delay SECONDS` to change that wait.
 The probe verifies host keys against the standard known-hosts
 files. Use `--known-hosts FILE` to select a different per-user trust file.
 Each offer is unsigned and ends without opening a channel,
