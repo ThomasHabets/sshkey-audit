@@ -2,6 +2,7 @@
 name = "sshkey-probe"
 version = "0.1.0"
 edition = "2024"
+default-run = "sshkey-probe"
 
 [dependencies]
 libssh-rs-sys = "0.2"

@@ -111,3 +111,22 @@ Use `-v debug` (or `--log-level debug`) to also see each probe as it starts.
 
 The exit status is 0 when every response matches policy, 1 when a response
 differs from policy, and 2 when input is invalid or any probe is inconclusive.
+
+## Rust authorized_keys audit
+
+```sh
+cargo run --manifest-path rust/Cargo.toml --bin sshkey-audit -- \
+  --keys keys.txt --accounts accounts.txt --groups groups.txt
+```
+
+This read-only audit uses the installed OpenSSH client and its configured
+identities, agent, and authentication providers. It runs one remote `cat`
+per account without a PTY, so the account must permit command execution.
+The default file is `.ssh/authorized_keys` relative to the remote login
+directory. An accounts-file path override is used literally.
+
+The audit defaults to batch mode. Use `--interactive` to allow normal SSH
+prompts, `--ssh-config PATH` to select a client config, and `-v debug` to
+change the log level. It compares public-key membership in the selected
+file, including entries with options. Exit status is 0 for a match, 1 for
+missing or unexpected keys, and 2 for invalid input or a failed audit.
