@@ -97,8 +97,11 @@ fn first_field(line: &[u8]) -> (&[u8], &[u8]) {
     (line, &[])
 }
 
-/// Read key types and blobs while treating comments as opaque bytes.
-fn authorized_keys(input: &[u8]) -> Result<Vec<(usize, &str, &str)>> {
+/// Read key types, blobs, and comments, allowing non-UTF-8 comments.
+type AuthorizedKey<'a> = (usize, &'a str, &'a str, &'a [u8]);
+
+/// Parse the entries in an authorized_keys file.
+fn authorized_keys(input: &[u8]) -> Result<Vec<AuthorizedKey<'_>>> {
     let mut entries = Vec::new();
     for (index, line) in input.split(|&byte| byte == b'\n').enumerate() {
         let line_number = index + 1;
@@ -120,10 +123,7 @@ fn authorized_keys(input: &[u8]) -> Result<Vec<(usize, &str, &str)>> {
         } else {
             first_field(rest)
         };
-        let blob = rest
-            .split(|byte| byte.is_ascii_whitespace())
-            .next()
-            .unwrap_or_default();
+        let (blob, comment) = first_field(rest);
         let blob = str::from_utf8(blob)
             .with_context(|| format!("line {line_number}: invalid key blob"))?;
         let unpadded = blob.trim_end_matches('=');
@@ -137,7 +137,7 @@ fn authorized_keys(input: &[u8]) -> Result<Vec<(usize, &str, &str)>> {
                     .all(|byte| byte.is_ascii_alphanumeric() || b"+/".contains(&byte)),
             "line {line_number}: expected an authorized_keys entry"
         );
-        entries.push((line_number, str::from_utf8(algorithm)?, unpadded));
+        entries.push((line_number, str::from_utf8(algorithm)?, unpadded, comment));
     }
     Ok(entries)
 }
@@ -183,7 +183,7 @@ fn run(args: Args) -> Result<u8> {
             .collect();
         let observed: HashSet<_> = entries
             .iter()
-            .map(|&(_, algorithm, blob)| (algorithm, blob))
+            .map(|&(_, algorithm, blob, _)| (algorithm, blob))
             .collect();
         let mut mismatch = false;
         for key in wanted {
@@ -192,9 +192,16 @@ fn run(args: Args) -> Result<u8> {
                 mismatch = true;
             }
         }
-        for (line, algorithm, blob) in entries {
+        for (line, algorithm, blob, comment) in entries {
             if !key_set.contains(&(algorithm, blob)) {
-                warn!("{target}: unexpected {algorithm} key on line {line}");
+                if comment.is_empty() {
+                    warn!("{target}: unexpected {algorithm} key on line {line}");
+                } else {
+                    warn!(
+                        "{target}: unexpected {algorithm} key on line {line} {:?}",
+                        String::from_utf8_lossy(comment)
+                    );
+                }
                 mismatch = true;
             }
         }
@@ -235,9 +242,9 @@ mod tests {
         assert_eq!(
             entries,
             [
-                (3, "ssh-ed25519", "AAA"),
-                (4, "ssh-ed25519", "AAA"),
-                (5, "ssh-rsa", "BBB")
+                (3, "ssh-ed25519", "AAA", b"new comment".as_slice()),
+                (4, "ssh-ed25519", "AAA", b"".as_slice()),
+                (5, "ssh-rsa", "BBB", b"comment\xff".as_slice())
             ]
         );
     }
