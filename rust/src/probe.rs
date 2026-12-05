@@ -1,9 +1,11 @@
 use std::ffi::{CStr, CString, c_long, c_uint, c_void};
+use std::io;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use anyhow::{Context, Result, bail};
 use libssh_rs_sys as ssh;
+use log::debug;
 use ssh::ssh_options_e::*;
 
 use sshkey_probe::{Account, Key};
@@ -47,6 +49,8 @@ impl Drop for PublicKey {
         unsafe { ssh::ssh_key_free(self.0) }
     }
 }
+
+const CONNECTION_RETRIES: u8 = 3;
 
 struct Session(ssh::ssh_session);
 
@@ -96,7 +100,12 @@ impl Session {
                 bail!(session.error());
             }
             if ssh::ssh_connect(raw) != 0 {
-                bail!(session.error());
+                let error = session.error();
+                // libssh reports connection timeouts through its diagnostic string.
+                if error.starts_with("Timeout connecting to ") || error == "Connection timed out" {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, error).into());
+                }
+                bail!(error);
             }
             let trust = ssh::ssh_session_is_known_server(raw);
             if trust != ssh::ssh_known_hosts_e_SSH_KNOWN_HOSTS_OK {
@@ -118,9 +127,31 @@ impl Drop for Session {
     }
 }
 
+/// Open a fresh session for each connection retry and stop on other errors.
+fn connect_with_retries(account: &Account, known_hosts: Option<&Path>) -> Result<Session> {
+    let mut retries = 0;
+    loop {
+        match Session::connect(account, known_hosts) {
+            Err(error)
+                if retries < CONNECTION_RETRIES
+                    && error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|error| error.kind() == io::ErrorKind::TimedOut) =>
+            {
+                retries += 1;
+                debug!(
+                    "{}@{}:{} connection timed out; retry {retries}/{CONNECTION_RETRIES}",
+                    account.user, account.host, account.port
+                );
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Send one unsigned offer and return whether the server accepted it.
 pub fn offer(account: &Account, known_hosts: Option<&Path>, key: &PublicKey) -> Result<bool> {
-    let session = Session::connect(account, known_hosts)?;
+    let session = connect_with_retries(account, known_hosts)?;
     // This sends a public-key query with the signature flag unset.
     let status = unsafe { ssh::ssh_userauth_try_publickey(session.0, null(), key.0) };
     if status == ssh::ssh_auth_e_SSH_AUTH_SUCCESS {
