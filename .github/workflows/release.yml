@@ -90,7 +90,7 @@ jobs:
             exit 1
           fi
           sed -i "0,/^version = /s/^version = .*/version = \"$version\"/" Cargo.toml
-          sed -i '/^name = "sshkey-probe"$/{n;s/^version = .*/version = "'"$version"'"/;}' Cargo.lock
+          sed -i '/^name = "sshkey-audit"$/{n;s/^version = .*/version = "'"$version"'"/;}' Cargo.lock
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
 
       - name: Test and build release

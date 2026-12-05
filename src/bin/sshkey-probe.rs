@@ -1,3 +1,4 @@
+#[path = "sshkey-probe/probe.rs"]
 mod probe;
 
 use std::{
@@ -16,7 +17,7 @@ use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use indicatif_log_bridge::LogWrapper;
 use log::{LevelFilter, debug, error, warn};
 
-use sshkey_probe::{Account, Accounts, Groups, Key, Keys, resolve_accounts};
+use sshkey_audit::{Account, Accounts, Groups, Key, Keys, resolve_accounts};
 
 #[derive(Parser)]
 #[command(about = "Audit SSH public-key offers against account policy")]

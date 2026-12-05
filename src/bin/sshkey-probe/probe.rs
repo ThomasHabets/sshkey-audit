@@ -10,7 +10,7 @@ use libssh_rs_sys as ssh;
 use log::debug;
 use ssh::ssh_options_e::*;
 
-use sshkey_probe::{Account, Key};
+use sshkey_audit::{Account, Key};
 
 pub struct PublicKey(ssh::ssh_key);
 

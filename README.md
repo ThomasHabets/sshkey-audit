@@ -36,7 +36,7 @@ Build with Cargo and the system libssh development package (`libssh-dev`
 on Debian), discoverable through `pkg-config`.
 
 ```sh
-cargo run -- \
+cargo run --bin sshkey-probe -- \
   --keys keys.txt --accounts accounts.txt --groups groups.txt
 ```
 

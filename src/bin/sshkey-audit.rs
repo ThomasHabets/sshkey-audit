@@ -14,7 +14,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args as ClapArgs, Parser, Subcommand};
 use log::{LevelFilter, error, info, warn};
 
-use sshkey_probe::{Account, Accounts, Groups, Key, Keys, resolve_accounts};
+use sshkey_audit::{Account, Accounts, Groups, Key, Keys, resolve_accounts};
 
 #[derive(Parser)]
 #[command(about = "Read and audit authorized_keys over SSH")]
