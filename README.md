@@ -8,17 +8,22 @@ This is not an official Google product.
 
 ```
 $ cat keys.txt
+# personal keys, since we can have comments.
 ssh-rsa AAAAAhuteonhuneo… my-awesome-laptop
 ssh-rsa AAAAhtuhsotiesi…  carol@my-desktop
+
+# blah blah comment about work stuff
 ssh-rsa AAAAhtuhutnuheo…  corp@work-laptop
 ssh-rsa AAAAhtuhuueoueo…  my-manager@their-work-laptop
 
 $ cat groups.txt
+# some comments blah
 home    my-awesome-laptop carol@my-desktop
 work    corp@work-laptop  my-manager@their-work-laptop
 laptops my-awesome-laptop corp@work-laptop
 
 $ cat accounts.txt
+# Also comments can be in this file
 alice@home.local                                  @home
 bob@foo.example.com                               @work
 carol@my-deskop.lan                               @laptops  carol@my-desktop
@@ -87,6 +92,10 @@ files. Use `--known-hosts FILE` to select a different per-user trust file.
 Each offer is unsigned and ends without opening a channel,
 or running a remote command. An accepted offer is one step in SSH
 authentication. The audit covers the supplied inventory.
+
+The probe logs to stderr at `info` by default. Results that match policy
+are logged at `debug`, mismatches at `warn`, and failed probes at `error`.
+Use `-v debug` (or `--log-level debug`) to also see each probe as it starts.
 
 The exit status is 0 when every response matches policy, 1 when a response
 differs from policy, and 2 when input is invalid or any probe is inconclusive.

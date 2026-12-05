@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use log::{LevelFilter, debug, error, warn};
 
 use sshkey_probe::{Accounts, Groups, Keys, resolve_accounts};
 
@@ -21,6 +22,9 @@ struct Args {
     accounts: PathBuf,
     #[arg(long)]
     groups: Option<PathBuf>,
+    /// Minimum severity to log on stderr (off, error, warn, info, debug, trace).
+    #[arg(short = 'v', long = "log-level", default_value = "info")]
+    log_level: LevelFilter,
     /// Use this file in place of the per-user known_hosts file.
     #[arg(long)]
     known_hosts: Option<PathBuf>,
@@ -71,25 +75,23 @@ fn run(args: Args) -> Result<u8> {
         for (key, public_key) in keys.iter().zip(&public_keys) {
             let allowed = expected.contains(&key.id);
             let expected = if allowed { "accepted" } else { "rejected" };
-            let result = match probe::offer(account, args.known_hosts.as_deref(), public_key) {
+            let pair = format!("{target}\t{:?}\texpected={expected}", key.id);
+            debug!("Probing {pair}");
+            match probe::offer(account, args.known_hosts.as_deref(), public_key) {
                 Ok(observed) => {
                     let outcome = if observed { "accepted" } else { "rejected" };
                     if observed != allowed {
                         exit = exit.max(1);
-                        format!("{outcome} (mismatch)")
+                        warn!("{pair}\tobserved={outcome} (mismatch)");
                     } else {
-                        outcome.into()
+                        debug!("{pair}\tobserved={outcome}");
                     }
                 }
                 Err(error) => {
                     exit = 2;
-                    format!("error ({:?})", format!("{error:#}"))
+                    error!("{pair}\tobserved=error ({:?})", format!("{error:#}"));
                 }
-            };
-            println!(
-                "{target}\t{:?}\texpected={expected}\tobserved={result}",
-                key.id
-            );
+            }
         }
     }
     Ok(exit)
@@ -97,10 +99,17 @@ fn run(args: Args) -> Result<u8> {
 
 /// Parse CLI arguments and report fatal errors with their causes.
 fn main() -> ExitCode {
-    match run(Args::parse()) {
+    let args = Args::parse();
+    env_logger::Builder::new()
+        .target(env_logger::Target::Stderr)
+        .filter_level(args.log_level)
+        .format_timestamp_millis()
+        .format_target(false)
+        .init();
+    match run(args) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("sshkey-probe: {error:#}");
+            error!("sshkey-probe: {error:#}");
             ExitCode::from(2)
         }
     }
