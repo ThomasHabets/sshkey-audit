@@ -1,5 +1,3 @@
-# Moved to [github.com/ThomasHabets/sshkey-audit](https://github.com/ThomasHabets/sshkey-audit)
-
 # sshkey-audit
 
 <https://github.com/ThomasHabets/sshkey-audit>
