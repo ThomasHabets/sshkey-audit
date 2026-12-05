@@ -3,7 +3,12 @@ name = "sshkey-probe"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-default-run = "sshkey-probe"
+default-run = "sshkey-audit"
+authors = ["Thomas Habets <thomas@habets.se>"]
+readme = "README.md"
+repository = "https://github.com/ThomasHabets/sshkey-audit"
+description = "Tooling to audit SSH key distribution"
+keywords = ["security", "ssh"]
 
 [dependencies]
 libssh-rs-sys = "0.2"
