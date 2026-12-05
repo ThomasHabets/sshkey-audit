@@ -9,3 +9,5 @@ clap = { version = "4", features = ["derive"] }
 anyhow = "1.0.105"
 log = { version = "0.4.35", features = ["std"] }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+indicatif = "0.18"
+indicatif-log-bridge = "0.2.3"

@@ -7,10 +7,13 @@ use std::{
     process::ExitCode,
     str::FromStr,
     thread,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use indicatif_log_bridge::LogWrapper;
 use log::{LevelFilter, debug, error, warn};
 
 use sshkey_probe::{Account, Accounts, Groups, Key, Keys, resolve_accounts};
@@ -41,7 +44,7 @@ fn read<T: FromStr<Err = anyhow::Error>>(path: &Path) -> Result<T> {
 }
 
 /// Validate the policy, probe every pair, and return the highest applicable exit status.
-fn run(args: Args) -> Result<u8> {
+fn run(args: Args, display: &MultiProgress) -> Result<u8> {
     let keys = read::<Keys>(&args.keys)?;
     let accounts = read::<Accounts>(&args.accounts)?;
     let keys = keys.as_slice();
@@ -80,13 +83,32 @@ fn run(args: Args) -> Result<u8> {
             .push((account, expected));
     }
 
+    let total = keys.len() as u64 * accounts.len() as u64;
+    if total == 0 {
+        return Ok(0);
+    }
+    let style = ProgressStyle::with_template(
+        "{wide_bar} {pos}/{len} checks · {keys_per_second} keys/s{msg}",
+    )?
+    .with_key(
+        "keys_per_second",
+        |state: &indicatif::ProgressState, out: &mut dyn std::fmt::Write| {
+            let _ = write!(out, "{:.1}", state.per_sec());
+        },
+    );
+    let progress = display.add(ProgressBar::new(total).with_style(style));
+    if !progress.is_hidden() {
+        progress.enable_steady_tick(Duration::from_millis(200));
+    }
     let known_hosts = args.known_hosts.as_deref();
-    Ok(thread::scope(|scope| {
+    let exit = thread::scope(|scope| {
         let mut workers = Vec::with_capacity(endpoints.len());
         let mut exit = 0;
         for ((host, port), accounts) in endpoints {
-            let worker = thread::Builder::new()
-                .spawn_scoped(scope, move || probe_endpoint(keys, accounts, known_hosts));
+            let progress = &progress;
+            let worker = thread::Builder::new().spawn_scoped(scope, move || {
+                probe_endpoint(keys, accounts, known_hosts, progress)
+            });
             match worker {
                 Ok(worker) => workers.push((host, port, worker)),
                 Err(err) => {
@@ -109,7 +131,14 @@ fn run(args: Args) -> Result<u8> {
             }
         }
         exit
-    }))
+    });
+    if progress.position() == total {
+        progress.finish();
+    } else {
+        progress.abandon_with_message(" · incomplete");
+    }
+    display.remove(&progress);
+    Ok(exit)
 }
 
 /// Probe accounts sharing an endpoint serially, keeping libssh keys local to the worker.
@@ -117,6 +146,7 @@ fn probe_endpoint(
     keys: &[Key],
     accounts: Vec<(&Account, &BTreeSet<String>)>,
     known_hosts: Option<&Path>,
+    progress: &ProgressBar,
 ) -> Result<u8> {
     let public_keys = keys
         .iter()
@@ -125,7 +155,7 @@ fn probe_endpoint(
     Ok(accounts
         .into_iter()
         .map(|(account, expected)| {
-            probe_account(account, expected, keys, &public_keys, known_hosts)
+            probe_account(account, expected, keys, &public_keys, known_hosts, progress)
         })
         .max()
         .unwrap_or(0))
@@ -138,6 +168,7 @@ fn probe_account(
     keys: &[Key],
     public_keys: &[probe::PublicKey],
     known_hosts: Option<&Path>,
+    progress: &ProgressBar,
 ) -> u8 {
     let mut exit = 0;
     let mut target = format!("{}@{}", account.user, account.host);
@@ -164,6 +195,7 @@ fn probe_account(
                 error!("{pair}\tobserved=error ({:?})", format!("{error:#}"));
             }
         }
+        progress.inc(1);
     }
     exit
 }
@@ -171,13 +203,19 @@ fn probe_account(
 /// Parse CLI arguments and report fatal errors with their causes.
 fn main() -> ExitCode {
     let args = Args::parse();
-    env_logger::Builder::new()
+    let logger = env_logger::Builder::new()
         .target(env_logger::Target::Stderr)
         .filter_level(args.log_level)
         .format_timestamp_millis()
         .format_target(false)
-        .init();
-    match run(args) {
+        .build();
+    let level = logger.filter();
+    let display = MultiProgress::new();
+    LogWrapper::new(display.clone(), logger)
+        .try_init()
+        .expect("logger should be initialized only once");
+    log::set_max_level(level);
+    match run(args, &display) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             error!("sshkey-probe: {error:#}");

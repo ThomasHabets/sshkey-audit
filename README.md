@@ -96,6 +96,9 @@ authentication. The audit covers the supplied inventory.
 Different host and port pairs are probed in parallel. Accounts sharing
 a host and port are probed one at a time, with keys offered in file order.
 Use consistent hostnames for accounts on the same endpoint.
+On an interactive terminal, stderr shows completed key–account checks
+and keys checked per second. Retries count toward elapsed time and each
+key–account pair advances the bar once, when its result is known.
 
 The probe logs to stderr at `info` by default. Results that match policy
 are logged at `debug`, mismatches at `warn`, and failed probes at `error`.
