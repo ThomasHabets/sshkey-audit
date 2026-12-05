@@ -1,19 +1,31 @@
 use std::{
     collections::HashSet,
     fs,
+    io::{self, Write},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::{Child, Command, ExitCode, Stdio},
     str::FromStr,
+    thread,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
-use clap::Parser;
+use clap::{Args as ClapArgs, Parser, Subcommand};
 use log::{LevelFilter, error, info, warn};
 
-use sshkey_probe::{Account, Accounts, Groups, Keys, resolve_accounts};
+use sshkey_probe::{Account, Accounts, Groups, Key, Keys, resolve_accounts};
 
 #[derive(Parser)]
 #[command(about = "Read and audit authorized_keys over SSH")]
+struct Cli {
+    #[command(flatten)]
+    args: Args,
+    #[command(subcommand)]
+    action: Action,
+}
+
+#[derive(ClapArgs)]
 struct Args {
     #[arg(long)]
     keys: PathBuf,
@@ -31,6 +43,14 @@ struct Args {
     log_level: LevelFilter,
 }
 
+#[derive(Subcommand)]
+enum Action {
+    /// Report missing and unexpected keys.
+    Check,
+    /// Reconcile authorized_keys with the account policy.
+    Fix,
+}
+
 /// Read an inventory or policy file and include its path in diagnostics.
 fn read<T: FromStr<Err = anyhow::Error>>(path: &Path) -> Result<T> {
     fs::read_to_string(path)
@@ -39,15 +59,8 @@ fn read<T: FromStr<Err = anyhow::Error>>(path: &Path) -> Result<T> {
         .with_context(|| format!("parse {}", path.display()))
 }
 
-/// Read a single file through the account's OpenSSH connection.
-fn fetch(account: &Account, args: &Args) -> Result<Vec<u8>> {
-    let path = account
-        .authorized_keys_path
-        .as_deref()
-        .unwrap_or(".ssh/authorized_keys");
-    // The remote shell interprets this string. Single-quote the path, using
-    // an escaped literal quote between quoted segments for each apostrophe.
-    let remote = format!("cat < '{}'", path.replace('\'', "'\\''"));
+/// Build the OpenSSH invocation using the account's authentication settings.
+fn ssh_command(account: &Account, args: &Args) -> Command {
     let mut ssh = Command::new("ssh");
     ssh.args(["-T", "-o", "ClearAllForwardings=yes"]);
     let batch_mode = if args.interactive {
@@ -59,14 +72,126 @@ fn fetch(account: &Account, args: &Args) -> Result<Vec<u8>> {
     if let Some(config) = &args.ssh_config {
         ssh.arg("-F").arg(config);
     }
-    let output = ssh
-        .arg("-p")
+    ssh.arg("-p")
         .arg(account.port.to_string())
         .arg("-l")
-        .arg(&account.user)
-        .arg("--")
-        .arg(&account.host)
-        .arg(remote)
+        .arg(&account.user);
+    ssh
+}
+
+/// Own the SSH master process and its private socket directory.
+struct Master {
+    child: Option<Child>,
+    directory: PathBuf,
+}
+
+impl Master {
+    /// Wait for an authenticated control socket or an error from OpenSSH.
+    fn start(account: &Account, args: &Args) -> Result<Self> {
+        let base = std::env::temp_dir();
+        let mut directory = None;
+        for index in 0..1024 {
+            let path = base.join(format!("ska-{}-{index}", std::process::id()));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    directory = Some(path);
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err).context("create SSH socket directory"),
+            }
+        }
+        let mut master = Self {
+            child: None,
+            directory: directory.context("could not allocate SSH socket directory")?,
+        };
+        let mut child = ssh_command(account, args)
+            .args([
+                "-M",
+                "-N",
+                "-o",
+                "ControlPersist=no",
+                "-o",
+                "ForkAfterAuthentication=no",
+                "-S",
+            ])
+            .arg(master.directory.join("s"))
+            .arg("--")
+            .arg(&account.host)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .context("start SSH master")?;
+        loop {
+            match child.try_wait() {
+                Ok(None) => {}
+                result => {
+                    master.child = Some(child);
+                    anyhow::bail!(
+                        "SSH master stopped before opening a control socket: {:?}",
+                        result?
+                    );
+                }
+            }
+            if master.directory.join("s").exists()
+                && master
+                    .client()
+                    .args(["-O", "check", "--", "localhost"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success())
+            {
+                master.child = Some(child);
+                return Ok(master);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Build a socket-only client. The failing proxy prevents fresh authentication.
+    fn client(&self) -> Command {
+        let mut ssh = Command::new("ssh");
+        ssh.args([
+            "-T",
+            "-F",
+            "/dev/null",
+            "-o",
+            "ProxyCommand=/bin/false",
+            "-S",
+        ])
+        .arg(self.directory.join("s"));
+        ssh
+    }
+}
+
+impl Drop for Master {
+    /// Reap the master and remove the private socket directory.
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Err(err) = fs::remove_dir_all(&self.directory) {
+            warn!(
+                "could not remove SSH socket directory {:?}: {err}",
+                self.directory
+            );
+        }
+    }
+}
+
+/// Quote a literal for the remote POSIX shell.
+fn quote(path: &str) -> String {
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+/// Read a single file through the selected OpenSSH connection.
+fn fetch(mut ssh: Command, path: &str) -> Result<Vec<u8>> {
+    let output = ssh
+        .arg(format!("cat < {}", quote(path)))
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
         .output()
@@ -77,6 +202,54 @@ fn fetch(account: &Account, args: &Args) -> Result<Vec<u8>> {
         output.status
     );
     Ok(output.stdout)
+}
+
+/// Stage a replacement and install it only if the snapshot still matches.
+fn replace(master: &Master, path: &str, original: &[u8], replacement: &[u8]) -> Result<()> {
+    let path = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("./{path}")
+    };
+    let remote = format!(
+        r#"set -eu
+target={}
+[ -f "$target" ] && [ ! -L "$target" ] || {{ echo 'target must be a regular file' >&2; exit 1; }}
+umask 077
+stage=$(mktemp -d "${{target%/*}}/.sshkey-audit.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+dd bs=1 count={} of="$stage/original" 2>/dev/null
+cp -p "$target" "$stage/replacement"
+dd bs=1 count={} of="$stage/replacement" 2>/dev/null
+[ "$(wc -c < "$stage/original")" -eq {} ]
+[ "$(wc -c < "$stage/replacement")" -eq {} ]
+[ -f "$target" ] && [ ! -L "$target" ] && cmp -s "$stage/original" "$target" ||
+    {{ echo 'authorized_keys changed since it was read' >&2; exit 1; }}
+mv -f "$stage/replacement" "$target"
+"#,
+        quote(&path),
+        original.len(),
+        replacement.len(),
+        original.len(),
+        replacement.len()
+    );
+    let mut child = master
+        .client()
+        .args(["--", "localhost", &remote])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("start authorized_keys update")?;
+    let mut input = child.stdin.take().context("open SSH input pipe")?;
+    let sent = input
+        .write_all(original)
+        .and_then(|()| input.write_all(replacement));
+    drop(input);
+    let status = child.wait().context("wait for authorized_keys update")?;
+    ensure!(status.success(), "could not update {path:?} ({status})");
+    sent.context("send authorized_keys update")
 }
 
 /// Split the leading options field without treating quoted spaces as separators.
@@ -143,7 +316,7 @@ fn authorized_keys(input: &[u8]) -> Result<Vec<AuthorizedKey<'_>>> {
 }
 
 /// Compare each readable file against its account policy and aggregate the exit status.
-fn run(args: Args) -> Result<u8> {
+fn run(args: Args, fix: bool) -> Result<u8> {
     let keys: Keys = read(&args.keys)?;
     let accounts: Accounts = read(&args.accounts)?;
     let groups: Groups = args
@@ -156,74 +329,118 @@ fn run(args: Args) -> Result<u8> {
     let mut exit = 0;
     for (account, expected) in accounts.as_slice().iter().zip(expected) {
         let target = format!("{}@{}:{}", account.user, account.host, account.port);
-        let file = match fetch(account, &args) {
-            Ok(file) => file,
-            Err(err) => {
-                error!("{target}: {err:#}");
-                exit = 2;
-                continue;
-            }
-        };
-        let entries = match authorized_keys(&file) {
-            Ok(entries) => entries,
-            Err(err) => {
-                error!("{target}: {err:#}");
-                exit = 2;
-                continue;
-            }
-        };
         let wanted: Vec<_> = keys
             .as_slice()
             .iter()
             .filter(|key| expected.contains(&key.id))
             .collect();
-        let key_set: HashSet<_> = wanted
-            .iter()
-            .map(|key| (key.algorithm.as_str(), key.blob.trim_end_matches('=')))
-            .collect();
-        let observed: HashSet<_> = entries
-            .iter()
-            .map(|&(_, algorithm, blob, _)| (algorithm, blob))
-            .collect();
-        let mut mismatch = false;
-        for key in wanted {
-            if !observed.contains(&(key.algorithm.as_str(), key.blob.trim_end_matches('='))) {
-                warn!("{target}: missing key {:?}", key.id);
-                mismatch = true;
+        match audit_account(account, &args, &target, &wanted, fix) {
+            Ok(status) => exit = exit.max(status),
+            Err(err) => {
+                error!("{target}: {err:#}");
+                exit = 2;
             }
-        }
-        for (line, algorithm, blob, comment) in entries {
-            if !key_set.contains(&(algorithm, blob)) {
-                if comment.is_empty() {
-                    warn!("{target}: unexpected {algorithm} key on line {line}");
-                } else {
-                    warn!(
-                        "{target}: unexpected {algorithm} key on line {line} {:?}",
-                        String::from_utf8_lossy(comment)
-                    );
-                }
-                mismatch = true;
-            }
-        }
-        if mismatch {
-            exit = exit.max(1);
-        } else {
-            info!("{target}: authorized_keys matches policy");
         }
     }
     Ok(exit)
 }
 
+/// Read, compare, and optionally reconcile one account on a single connection.
+fn audit_account(
+    account: &Account,
+    args: &Args,
+    target: &str,
+    wanted: &[&Key],
+    fix: bool,
+) -> Result<u8> {
+    let path = account
+        .authorized_keys_path
+        .as_deref()
+        .unwrap_or(".ssh/authorized_keys");
+    let master = fix.then(|| Master::start(account, args)).transpose()?;
+    let mut ssh = match &master {
+        Some(master) => master.client(),
+        None => ssh_command(account, args),
+    };
+    ssh.arg("--").arg(if master.is_some() {
+        "localhost"
+    } else {
+        &account.host
+    });
+    let original = fetch(ssh, path)?;
+    let Some(replacement) = reconcile(&original, wanted, target)? else {
+        info!("{target}: authorized_keys matches policy");
+        return Ok(0);
+    };
+    match master {
+        Some(master) => {
+            authorized_keys(&replacement).context("validate replacement")?;
+            replace(&master, path, &original, &replacement)?;
+            info!("{target}: updated authorized_keys");
+            Ok(0)
+        }
+        None => Ok(1),
+    }
+}
+
+/// Preserve matching lines and append missing keys in inventory order.
+fn reconcile(original: &[u8], wanted: &[&Key], target: &str) -> Result<Option<Vec<u8>>> {
+    let entries = authorized_keys(original)?;
+    let key_set: HashSet<_> = wanted
+        .iter()
+        .map(|key| (key.algorithm.as_str(), key.blob.trim_end_matches('=')))
+        .collect();
+    let observed: HashSet<_> = entries
+        .iter()
+        .map(|&(_, kind, blob, _)| (kind, blob))
+        .collect();
+    let mut unexpected = HashSet::new();
+    for (line, kind, blob, comment) in entries {
+        if !key_set.contains(&(kind, blob)) {
+            if comment.is_empty() {
+                warn!("{target}: unexpected {kind} key on line {line}");
+            } else {
+                warn!(
+                    "{target}: unexpected {kind} key on line {line} {:?}",
+                    String::from_utf8_lossy(comment)
+                );
+            }
+            unexpected.insert(line);
+        }
+    }
+    let missing: Vec<_> = wanted
+        .iter()
+        .filter(|key| !observed.contains(&(key.algorithm.as_str(), key.blob.trim_end_matches('='))))
+        .collect();
+    if unexpected.is_empty() && missing.is_empty() {
+        return Ok(None);
+    }
+    let mut replacement = Vec::new();
+    for (index, line) in original.split_inclusive(|&byte| byte == b'\n').enumerate() {
+        if !unexpected.contains(&(index + 1)) {
+            replacement.extend_from_slice(line);
+        }
+    }
+    for key in missing {
+        warn!("{target}: missing key {:?}", key.id);
+        if !replacement.is_empty() && !replacement.ends_with(b"\n") {
+            replacement.push(b'\n');
+        }
+        writeln!(replacement, "{} {} {}", key.algorithm, key.blob, key.id)?;
+    }
+    Ok(Some(replacement))
+}
+
 /// Initialize stderr logging and return the audit status.
 fn main() -> ExitCode {
-    let args = Args::parse();
+    let Cli { args, action } = Cli::parse();
     env_logger::Builder::new()
         .target(env_logger::Target::Stderr)
         .filter_level(args.log_level)
         .format_timestamp_millis()
         .format_target(false)
         .init();
-    match run(args) {
+    match run(args, matches!(action, Action::Fix)) {
         Ok(status) => ExitCode::from(status),
         Err(err) => {
             error!("sshkey-audit: {err:#}");
@@ -246,6 +463,30 @@ mod tests {
                 (4, "ssh-ed25519", "AAA", b"".as_slice()),
                 (5, "ssh-rsa", "BBB", b"comment\xff".as_slice())
             ]
+        );
+    }
+
+    #[test]
+    fn reconciles_membership_without_rewriting_retained_lines() {
+        let retained = b"command=\"echo hello world\" ssh-ed25519 AAA= old\n";
+        let original = [
+            b"# heading\n\n".as_slice(),
+            retained,
+            b"ssh-rsa CCC comment\n",
+        ]
+        .concat();
+        let allowed: Key = "ssh-ed25519 AAA inventory".parse().unwrap();
+        let added: Key = "ssh-rsa BBB new".parse().unwrap();
+        let wanted = [&allowed, &added];
+        let fixed = reconcile(&original, &wanted, "test").unwrap().unwrap();
+        assert_eq!(
+            fixed,
+            [b"# heading\n\n".as_slice(), retained, b"ssh-rsa BBB new\n"].concat()
+        );
+        assert!(reconcile(&fixed, &wanted, "test").unwrap().is_none());
+        assert_eq!(
+            reconcile(&original, &[], "test").unwrap().unwrap(),
+            b"# heading\n\n"
         );
     }
 

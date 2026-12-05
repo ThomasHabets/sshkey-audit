@@ -116,14 +116,20 @@ differs from policy, and 2 when input is invalid or any probe is inconclusive.
 
 ```sh
 cargo run --manifest-path rust/Cargo.toml --bin sshkey-audit -- \
-  --keys keys.txt --accounts accounts.txt --groups groups.txt
+  --keys keys.txt --accounts accounts.txt --groups groups.txt check
 ```
 
-This read-only audit uses the installed OpenSSH client and its configured
+The `check` subcommand uses the installed OpenSSH client and its configured
 identities, agent, and authentication providers. It runs one remote `cat`
 per account without a PTY, so the account must permit command execution.
 The default file is `.ssh/authorized_keys` relative to the remote login
 directory. An accounts-file path override is used literally.
+
+Use `fix` in place of `check` to reconcile the file. It leaves matching files
+untouched, preserves allowed entries and their options, removes unexpected
+entries, and appends missing keys. It reads and updates over one authenticated
+OpenSSH connection per account. A missing file or a change detected before
+replacement is an error. Successful fixes return 0.
 
 The audit defaults to batch mode. Use `--interactive` to allow normal SSH
 prompts, `--ssh-config PATH` to select a client config, and `-v debug` to
